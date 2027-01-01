@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>个性化商品推荐系统</title>
+<script src="/static/vendor/vue.global.prod.js"></script>
+<style>
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:#f4f6fb;color:#1f2430}
+  header{background:linear-gradient(120deg,#2b3a67,#5b4b8a);color:#fff;padding:22px 32px}
+  header h1{margin:0;font-size:22px} header p{margin:6px 0 0;opacity:.85;font-size:13px}
+  main{max-width:1180px;margin:20px auto;padding:0 16px 40px}
+  .card{background:#fff;border-radius:12px;padding:18px 20px;margin-bottom:16px;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+  select,button{padding:8px 14px;border-radius:8px;border:1px solid #d5dae6;font-size:14px;background:#fff;cursor:pointer}
+  button.primary{background:#5b4b8a;color:#fff;border-color:#5b4b8a}
+  button.active{background:#2b3a67;color:#fff}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px;margin-top:14px}
+  .item{border:1px solid #e6e9f2;border-radius:10px;padding:14px}
+  .item h4{margin:0 0 6px;font-size:15px}
+  .tag{display:inline-block;background:#eef0fa;color:#5b4b8a;border-radius:6px;padding:1px 8px;font-size:12px;margin-right:4px}
+  .reason{color:#8a6d1a;background:#fdf6e0;border-radius:6px;padding:4px 8px;font-size:12px;margin-top:8px}
+  .price{color:#d64545;font-weight:700}
+  .stars button{border:none;background:none;font-size:18px;padding:0 2px;color:#ccc}
+  .stars button.on{color:#f5a623}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{padding:8px 10px;border-bottom:1px solid #eef0f5;text-align:left}
+  .bar{height:10px;background:#e6e9f2;border-radius:5px;overflow:hidden;min-width:120px}
+  .bar i{display:block;height:100%;background:linear-gradient(90deg,#5b4b8a,#9a7fd4)}
+  .muted{color:#7a8194;font-size:13px}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>个性化商品推荐系统</h1>
+    <p>多路召回（UserCF / ItemCF / SVD / 内容 / 热门）→ GBDT 排序 · 冷启动 · 实时反馈 · 离线评估
+      <span v-if="stats">｜ {{stats.users}} 用户 · {{stats.items}} 商品 · {{stats.ratings}} 条评分 · 稀疏度 {{(1-stats.density).toFixed(1)*100}}%</span></p>
+  </header>
+  <main>
+    <section class="card">
+      <div class="row">
+        <label>选择用户
+          <select v-model.number="uid" @change="loadRec">
+            <option v-for="u in users" :value="u.user_id">{{u.name}}（偏好：{{u.fav_categories.join('、')}}）</option>
+          </select>
+        </label>
+        <span>
+          <button v-for="a in algos" :key="a.key" :class="{active:algo===a.key}" @click="algo=a.key;loadRec()">{{a.label}}</button>
+        </span>
+      </div>
+      <div class="grid">
+        <div class="item" v-for="it in items" :key="it.item_id">
+          <h4>{{it.name}}</h4>
+          <div><span class="tag">{{it.category}}</span><span class="tag" v-for="t in it.tags">{{t}}</span></div>
+          <p><span class="price">¥{{it.price}}</span> <span class="muted">均分 {{it.avg_rating}} · 得分 {{it.score}}</span></p>
+          <div class="reason">推荐理由：{{it.reason}}</div>
+          <div class="stars" title="评分反馈，实时更新偏好">
+            <button v-for="s in 5" :class="{on:(myRatings[it.item_id]||0)>=s}" @click="rate(it,s)">★</button>
+            <span class="muted" v-if="myRatings[it.item_id]">已反馈 {{myRatings[it.item_id]}} 分</span>
+          </div>
+          <button @click="loadSimilar(it)">看相似商品</button>
+        </div>
+      </div>
+      <div v-if="similar.length">
+        <h3>与《{{similarOf}}》相似的商品</h3>
+        <div class="row">
+          <span class="tag" v-for="s in similar">{{s.name}}（{{s.category}} · ¥{{s.price}} · 相似度 {{s.similarity}}）</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>新用户冷启动</h3>
+      <p class="muted">模拟新用户入驻时选择感兴趣类目（不选则全站热门兜底）：</p>
+      <div class="row">
+        <button v-for="c in categories" :class="{active:coldCats.includes(c)}" @click="toggleCold(c)">{{c}}</button>
+        <button class="primary" @click="loadCold">生成冷启动推荐</button>
+      </div>
+      <div class="grid">
+        <div class="item" v-for="it in coldItems" :key="it.item_id">
+          <h4>{{it.name}}</h4>
+          <div><span class="tag">{{it.category}}</span></div>
+          <p><span class="price">¥{{it.price}}</span> <span class="muted">均分 {{it.avg_rating}}</span></p>
+          <div class="reason">{{it.reason}}</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row"><h3 style="margin:0">离线评估对比</h3>
+        <button class="primary" @click="loadEval">运行评估（Recall@10 / NDCG@10 / 覆盖率）</button>
+        <span class="muted" v-if="evalData">排序模型 AUC：GBDT {{evalData.ranker_auc}} vs 逻辑回归 {{evalData.lr_auc}}</span>
+      </div>
+      <table v-if="evalData">
+        <tr><th>算法</th><th>Recall@10</th><th></th><th>NDCG@10</th><th>覆盖率</th></tr>
+        <tr v-for="row in evalRows" :key="row.name">
+          <td><b>{{row.label}}</b></td><td>{{row.recall}}</td>
+          <td><div class="bar"><i :style="{width:(row.recall/maxRecall*100)+'%'}"></i></div></td>
+          <td>{{row.ndcg}}</td><td>{{row.coverage}}</td>
+        </tr>
+      </table>
+    </section>
+  </main>
+</div>
+<script>
+const {createApp} = Vue;
+createApp({
+  data: () => ({
+    stats: null, users: [], uid: 0, algo: 'ranked', items: [],
+    algos: [
+      {key:'ranked',label:'召回+GBDT排序'},{key:'hybrid',label:'多路融合'},
+      {key:'itemcf',label:'ItemCF'},{key:'usercf',label:'UserCF'},
+      {key:'svd',label:'SVD矩阵分解'},{key:'content',label:'内容召回'},{key:'hot',label:'热门兜底'}],
+    myRatings: {}, similar: [], similarOf: '',
+    categories: [], coldCats: [], coldItems: [], evalData: null,
+  }),
+  computed: {
+    evalRows() {
+      if (!this.evalData) return [];
+      const labels = {hot:'热门兜底',content:'内容召回',usercf:'UserCF',itemcf:'ItemCF',
+                      svd:'SVD矩阵分解',hybrid:'多路融合',ranked:'召回+GBDT排序'};
+      return Object.entries(this.evalData.algorithms)
+        .map(([name,v]) => ({name, label:labels[name], ...v}))
+        .sort((a,b) => b.recall - a.recall);
+    },
+    maxRecall() { return Math.max(...this.evalRows.map(r => r.recall), 0.01); },
+  },
+  methods: {
+    async loadRec() {
+      const r = await fetch(`/api/recommend/${this.uid}?n=12&algo=${this.algo}`);
+      this.items = (await r.json()).items;
+    },
+    async rate(it, s) {
+      this.myRatings[it.item_id] = s;
+      const r = await fetch('/api/feedback', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({user_id:this.uid, item_id:it.item_id, rating:s})});
+      const d = await r.json();
+      if (this.algo === 'ranked') this.items = d.items;  // 实时反馈后刷新推荐
+    },
+    async loadSimilar(it) {
+      const r = await fetch(`/api/items/${it.item_id}/similar`);
+      this.similar = (await r.json()).items; this.similarOf = it.name;
+    },
+    toggleCold(c) {
+      const i = this.coldCats.indexOf(c);
+      i >= 0 ? this.coldCats.splice(i,1) : this.coldCats.push(c);
+    },
+    async loadCold() {
+      const r = await fetch('/api/coldstart', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({categories:this.coldCats, n:8})});
+      this.coldItems = (await r.json()).items;
+    },
+    async loadEval() {
+      const r = await fetch('/api/evaluate?k=10');
+      this.evalData = await r.json();
+    },
+  },
+  async mounted() {
+    this.stats = await (await fetch('/api/stats')).json();
+    this.categories = this.stats.categories;
+    this.users = await (await fetch('/api/users?limit=30')).json();
+    await this.loadRec();
+  },
+}).mount('#app');
+</script>
+</body>
+</html>
